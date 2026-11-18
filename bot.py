@@ -1,0 +1,531 @@
+"""
+Telegram leech bot (Pyrogram / MTProto -> uploads up to 2 GB per file).
+
+Supports:
+  * Google Drive files + folders (via gdown)
+  * HLS (.m3u8) links, incl. separate video + audio playlists -> merged into one MP4
+  * Plain direct HTTP(S) links
+
+Usage in chat:
+  <paste one or more links>            -> leeches each one
+  <video.m3u8> <audio.m3u8>            -> merged into a single file
+  <links> | My File Name               -> optional custom name (no extension needed)
+  /leech <links>                       -> same thing, explicit command
+
+Live progress panel shows %, size, speed, ETA and elapsed time.
+If the bot is restarted/redeployed, every user with a running task is notified.
+"""
+import asyncio
+import logging
+import os
+import re
+import shutil
+import sys
+import time
+import uuid
+from dataclasses import dataclass, field
+from pathlib import Path
+from urllib.parse import unquote, urlparse
+
+import aiohttp
+from pyrogram import Client, filters, idle
+from pyrogram.types import CallbackQuery, InlineKeyboardButton, InlineKeyboardMarkup, Message
+
+logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
+log = logging.getLogger("leech")
+
+API_ID = int(os.environ["API_ID"])
+API_HASH = os.environ["API_HASH"]
+BOT_TOKEN = os.environ["BOT_TOKEN"]
+# Comma separated Telegram user IDs allowed to use the bot. Empty = everyone (not recommended).
+AUTH_USERS = {int(x) for x in os.environ.get("AUTH_USERS", "").split(",") if x.strip()}
+DOWNLOAD_DIR = Path(os.environ.get("DOWNLOAD_DIR", "downloads"))
+MAX_PARALLEL = int(os.environ.get("MAX_PARALLEL", "2"))
+TG_LIMIT = 2000 * 1024 * 1024  # stay safely under 2 GiB (use 3.9 GB if the uploader account is Premium)
+
+UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124 Safari/537.36"
+URL_RE = re.compile(r"https?://[^\s<>\"']+")
+GDRIVE_RE = re.compile(r"https?://(drive|docs)\.google\.com/")
+VIDEO_EXT = {".mp4", ".mkv", ".webm", ".mov", ".avi", ".m4v", ".ts"}
+
+app = Client("leechbot", api_id=API_ID, api_hash=API_HASH, bot_token=BOT_TOKEN, in_memory=True)
+sem = asyncio.Semaphore(MAX_PARALLEL)
+
+
+# ---------------------------------------------------------------- active job registry
+@dataclass
+class Job:
+    id: str
+    chat_id: int
+    reply_to: int
+    user_id: int
+    status: Message
+    task: asyncio.Task | None = None
+    cancelled: bool = False
+    started: float = field(default_factory=time.time)
+
+
+ACTIVE: dict[str, Job] = {}
+
+
+def cancel_kb(job_id: str) -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup([[InlineKeyboardButton("❌ Cancel", callback_data=f"cancel:{job_id}")]])
+
+
+# ---------------------------------------------------------------- formatting helpers
+def human(n: float) -> str:
+    for unit in ("B", "KB", "MB", "GB"):
+        if n < 1024:
+            return f"{n:.1f} {unit}"
+        n /= 1024
+    return f"{n:.1f} TB"
+
+
+def fmt_time(sec: float | None) -> str:
+    if sec is None or sec < 0 or sec == float("inf"):
+        return "—"
+    sec = int(sec)
+    h, rem = divmod(sec, 3600)
+    m, s = divmod(rem, 60)
+    if h:
+        return f"{h}h {m:02d}m {s:02d}s"
+    if m:
+        return f"{m}m {s:02d}s"
+    return f"{s}s"
+
+
+def bar(frac: float, width: int = 14) -> str:
+    frac = min(max(frac, 0.0), 1.0)
+    filled = int(round(width * frac))
+    return "█" * filled + "░" * (width - filled)
+
+
+def safe_name(name: str) -> str:
+    return re.sub(r'[\\/:*?"<>|]+', "_", name).strip() or "file"
+
+
+def is_m3u8(url: str) -> bool:
+    return ".m3u8" in urlparse(url).path.lower()
+
+
+async def run(*cmd: str) -> tuple[int, str]:
+    proc = await asyncio.create_subprocess_exec(
+        *cmd, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE
+    )
+    out, err = await proc.communicate()
+    return proc.returncode, (out + err).decode(errors="ignore")[-800:]
+
+
+# ---------------------------------------------------------------- progress panel
+class Panel:
+    """Owns the single status message; throttles edits."""
+
+    def __init__(self, msg: Message, job_id: str):
+        self.msg = msg
+        self.job_id = job_id
+        self.last = 0.0
+
+    async def set(self, text: str, force: bool = False, buttons: bool = True):
+        now = time.time()
+        if not force and now - self.last < 4:
+            return
+        self.last = now
+        try:
+            # Editing without reply_markup removes the keyboard, so pass it on every frame while running.
+            await self.msg.edit_text(text, reply_markup=cancel_kb(self.job_id) if buttons else None)
+        except Exception:  # FloodWait / MessageNotModified etc. -> just skip this frame
+            pass
+
+
+class Tracker:
+    """Computes smoothed speed + ETA and renders the panel for one transfer."""
+
+    def __init__(self, panel: Panel, stage: str, name: str, idx: tuple[int, int] | None = None):
+        self.panel, self.stage, self.name, self.idx = panel, stage, name, idx
+        self.start = time.time()
+        self.last_t, self.last_b, self.speed = self.start, 0, 0.0
+
+    async def update(self, done: float, total: float = 0, frac: float | None = None, force: bool = False):
+        now = time.time()
+        dt = now - self.last_t
+        if dt >= 1:
+            inst = max(done - self.last_b, 0) / dt
+            self.speed = inst if self.speed == 0 else 0.7 * self.speed + 0.3 * inst
+            self.last_t, self.last_b = now, done
+
+        elapsed = now - self.start
+        if frac is None and total:
+            frac = done / total
+        eta = None
+        if frac is not None and 0 < frac < 1 and elapsed > 2:
+            eta = elapsed * (1 - frac) / frac
+        elif total and self.speed > 0:
+            eta = (total - done) / self.speed
+
+        head = f"{self.stage}" + (f"  ({self.idx[0]}/{self.idx[1]})" if self.idx and self.idx[1] > 1 else "")
+        lines = [head, f"📄 {self.name[:60]}"]
+        if frac is not None:
+            lines.append(f"[{bar(frac)}] {frac * 100:.1f}%")
+        size = human(done) + (f" / {human(total)}" if total else "")
+        lines += [
+            f"📦 {size}",
+            f"🚀 Speed: {human(self.speed)}/s",
+            f"⏳ ETA: {fmt_time(eta)}",
+            f"⏱ Elapsed: {fmt_time(elapsed)}",
+        ]
+        await self.panel.set("\n".join(lines), force=force)
+
+
+# ---------------------------------------------------------------- downloaders
+async def dl_direct(url: str, dest: Path, name: str | None, panel: Panel, idx) -> Path:
+    timeout = aiohttp.ClientTimeout(total=None, sock_connect=30)
+    async with aiohttp.ClientSession(headers={"User-Agent": UA}, timeout=timeout) as s:
+        async with s.get(url, allow_redirects=True) as r:
+            r.raise_for_status()
+            fname = name
+            if not fname:
+                cd = r.headers.get("Content-Disposition", "")
+                m = re.search(r'filename\*?=(?:UTF-8\'\')?"?([^";]+)', cd)
+                fname = unquote(m.group(1)) if m else unquote(Path(urlparse(url).path).name) or "download"
+            path = dest / safe_name(fname)
+            total = int(r.headers.get("Content-Length", 0))
+            tr = Tracker(panel, "⬇️ Downloading", path.name, idx)
+            done = 0
+            with open(path, "wb") as f:
+                async for chunk in r.content.iter_chunked(1 << 20):
+                    f.write(chunk)
+                    done += len(chunk)
+                    await tr.update(done, total)
+    return path
+
+
+def dir_size(p: Path) -> int:
+    return sum(f.stat().st_size for f in p.rglob("*") if f.is_file())
+
+
+async def dl_gdrive(url: str, dest: Path, panel: Panel) -> list[Path]:
+    # gdown runs as a subprocess (not a thread) so the Cancel button can really kill it.
+    out_dir = dest / f"gd_{uuid.uuid4().hex[:6]}"
+    out_dir.mkdir(parents=True, exist_ok=True)
+    if "/folders/" in url:
+        cmd = [sys.executable, "-m", "gdown", "--folder", url, "-O", str(out_dir), "-q"]
+        label = "Google Drive folder"
+    else:
+        cmd = [sys.executable, "-m", "gdown", "--fuzzy", url, "-O", str(out_dir) + os.sep, "-q"]
+        label = "Google Drive file"
+
+    proc = await asyncio.create_subprocess_exec(
+        *cmd, stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.PIPE
+    )
+    err_task = asyncio.ensure_future(proc.stderr.read())
+    tr = Tracker(panel, "⬇️ Downloading", label)
+    await tr.update(0, force=True)
+    try:
+        while proc.returncode is None:
+            try:
+                await asyncio.wait_for(proc.wait(), timeout=2)
+            except asyncio.TimeoutError:
+                await tr.update(dir_size(out_dir))  # gdown has no callback, so watch the folder grow
+    except asyncio.CancelledError:
+        proc.kill()
+        raise
+    err = (await err_task).decode(errors="ignore")[-600:]
+
+    files = sorted(p for p in out_dir.rglob("*") if p.is_file() and not p.name.endswith((".part", ".tmp")))
+    if proc.returncode != 0 or not files:
+        raise RuntimeError(f"Drive download failed (private file, or daily quota exceeded).\n{err}")
+    return files
+
+
+async def hls_duration(url: str) -> float:
+    rc, out = await run(
+        "ffprobe", "-v", "error", "-user_agent", UA,
+        "-show_entries", "format=duration", "-of", "csv=p=0", url,
+    )
+    try:
+        return float(out.strip().splitlines()[-1])
+    except Exception:
+        return 0.0
+
+
+async def dl_hls(video_url: str, audio_url: str | None, dest: Path, name: str, panel: Panel, idx) -> Path:
+    """Download an HLS stream (optionally separate audio playlist) and mux into one MP4."""
+    out = dest / (safe_name(name) + ".mp4")
+    tr = Tracker(panel, "⬇️ Downloading + merging" if audio_url else "⬇️ Downloading stream", out.name, idx)
+    await tr.update(0, force=True)
+    duration = await hls_duration(video_url)
+
+    inp = ["-user_agent", UA, "-protocol_whitelist", "file,http,https,tcp,tls,crypto", "-allowed_extensions", "ALL"]
+    cmd = ["ffmpeg", "-y", "-hide_banner", "-loglevel", "error", "-nostats", "-progress", "pipe:1"]
+    cmd += inp + ["-i", video_url]
+    if audio_url:
+        cmd += inp + ["-i", audio_url, "-map", "0:v:0", "-map", "1:a:0"]
+    cmd += ["-c", "copy", "-movflags", "+faststart", str(out)]
+
+    proc = await asyncio.create_subprocess_exec(
+        *cmd, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE
+    )
+    err_task = asyncio.ensure_future(proc.stderr.read())
+    pos, size = 0.0, 0
+    try:
+        while True:
+            line = await proc.stdout.readline()
+            if not line:
+                break
+            k, _, v = line.decode(errors="ignore").strip().partition("=")
+            if k == "out_time_us" and v.lstrip("-").isdigit():
+                pos = int(v) / 1_000_000
+            elif k == "total_size" and v.isdigit():
+                size = int(v)
+            elif k == "progress":
+                frac = pos / duration if duration else None
+                await tr.update(size, frac=frac)
+        await proc.wait()
+    except asyncio.CancelledError:
+        proc.kill()
+        raise
+    err = (await err_task).decode(errors="ignore")[-800:]
+    if proc.returncode != 0 or not out.exists() or out.stat().st_size == 0:
+        raise RuntimeError(f"ffmpeg failed (links may have expired):\n{err}")
+    return out
+
+
+# ---------------------------------------------------------------- upload
+async def split_file(path: Path) -> list[Path]:
+    """Byte-split files above the Telegram limit (rejoin with `cat name.* > name`)."""
+    parts = []
+    with open(path, "rb") as src:
+        i = 1
+        while True:
+            chunk_path = path.with_name(f"{path.name}.{i:03d}")
+            written = 0
+            with open(chunk_path, "wb") as dst:
+                while written < TG_LIMIT:
+                    buf = src.read(min(16 << 20, TG_LIMIT - written))
+                    if not buf:
+                        break
+                    dst.write(buf)
+                    written += len(buf)
+            if written == 0:
+                chunk_path.unlink()
+                break
+            parts.append(chunk_path)
+            i += 1
+    path.unlink()
+    return parts
+
+
+async def probe(path: Path) -> tuple[int, int, int]:
+    """Return (duration, width, height) via ffprobe; zeros on failure."""
+    rc, out = await run(
+        "ffprobe", "-v", "error", "-select_streams", "v:0",
+        "-show_entries", "stream=width,height:format=duration",
+        "-of", "csv=p=0:s=x", str(path),
+    )
+    try:
+        nums = re.findall(r"[\d.]+", out)
+        w, h, d = int(nums[0]), int(nums[1]), int(float(nums[2]))
+        return d, w, h
+    except Exception:
+        return 0, 0, 0
+
+
+async def make_thumb(path: Path, duration: int) -> Path | None:
+    thumb = path.with_suffix(".jpg")
+    ts = str(min(max(duration // 10, 1), 60))
+    rc, _ = await run("ffmpeg", "-y", "-ss", ts, "-i", str(path), "-vframes", "1", "-vf", "scale=320:-1", str(thumb))
+    return thumb if rc == 0 and thumb.exists() else None
+
+
+async def upload(client: Client, job: Job, path: Path, panel: Panel, idx: tuple[int, int]):
+    files = [path]
+    if path.stat().st_size > TG_LIMIT:
+        await panel.set(f"✂️ {path.name}\n{human(path.stat().st_size)} is over Telegram's limit, splitting…", force=True)
+        files = await split_file(path)
+
+    for n, f in enumerate(files, 1):
+        # Combine "file i of N" and "part j of M" into one counter when splitting
+        label_idx = idx if len(files) == 1 else (n, len(files))
+        tr = Tracker(panel, "⬆️ Uploading", f.name, label_idx)
+        await tr.update(0, f.stat().st_size, force=True)
+
+        async def cb(cur, tot, tr=tr):
+            await tr.update(cur, tot)
+
+        if f.suffix.lower() in VIDEO_EXT and len(files) == 1:
+            dur, w, h = await probe(f)
+            thumb = await make_thumb(f, dur)
+            await client.send_video(
+                job.chat_id, str(f), caption=f.name, duration=dur, width=w, height=h,
+                thumb=str(thumb) if thumb else None, supports_streaming=True,
+                progress=cb, reply_to_message_id=job.reply_to,
+            )
+        else:
+            await client.send_document(
+                job.chat_id, str(f), caption=f.name, force_document=True,
+                progress=cb, reply_to_message_id=job.reply_to,
+            )
+
+
+# ---------------------------------------------------------------- job
+async def process(client: Client, message: Message, text: str):
+    name = None
+    if "|" in text:
+        text, name = text.rsplit("|", 1)
+        name = name.strip() or None
+    urls = [u.rstrip(").,]") for u in URL_RE.findall(text)]
+    if not urls:
+        return await message.reply_text("Send me a link (Google Drive, .m3u8 or direct URL).")
+
+    job_id = uuid.uuid4().hex[:10]
+    status = await message.reply_text("⏳ Queued…", reply_markup=cancel_kb(job_id))
+    panel = Panel(status, job_id)
+    job = Job(id=job_id, chat_id=message.chat.id, reply_to=message.id,
+              user_id=message.from_user.id, status=status, task=asyncio.current_task())
+    ACTIVE[job.id] = job
+    job_dir = DOWNLOAD_DIR / job.id
+    job_dir.mkdir(parents=True, exist_ok=True)
+
+    try:
+        async with sem:
+            files: list[Path] = []
+            m3u8s = [u for u in urls if is_m3u8(u)]
+            others = [u for u in urls if not is_m3u8(u)]
+
+            # --- HLS: either 1 combined playlist, or a video + audio pair
+            if m3u8s:
+                video, audio = None, None
+                if len(m3u8s) >= 2:
+                    for u in m3u8s:
+                        if "st=audio" in u or "/audio" in u:
+                            audio = audio or u
+                        else:
+                            video = video or u
+                    video = video or m3u8s[0]
+                    audio = audio or (m3u8s[1] if m3u8s[1] != video else None)
+                else:
+                    video = m3u8s[0]
+                files.append(await dl_hls(video, audio, job_dir, name or f"video_{int(time.time())}", panel, None))
+
+            for u in others:
+                if GDRIVE_RE.match(u):
+                    files += await dl_gdrive(u, job_dir, panel)
+                else:
+                    files.append(await dl_direct(u, job_dir, name if len(others) == 1 and not m3u8s else None, panel, None))
+
+            for i, f in enumerate(files, 1):
+                await upload(client, job, f, panel, (i, len(files)))
+
+            await status.delete()
+    except asyncio.CancelledError:
+        if job.cancelled:  # user pressed the Cancel button
+            await panel.set("🛑 Cancelled. Temporary files were removed.", force=True, buttons=False)
+        else:  # shutdown/redeploy; the user was already told by notify_shutdown()
+            raise
+    except Exception as e:
+        log.exception("job failed")
+        await panel.set(f"❌ Failed:\n{e}"[:4000], force=True, buttons=False)
+    finally:
+        ACTIVE.pop(job.id, None)
+        shutil.rmtree(job_dir, ignore_errors=True)
+
+
+async def notify_shutdown():
+    """Called when the process gets SIGTERM (Render deploy/restart): tell every user with a running task."""
+    jobs = list(ACTIVE.values())
+    if not jobs:
+        return
+    log.info("Shutting down with %d active job(s); notifying users", len(jobs))
+    text = (
+        "⚠️ The bot is restarting (new deployment or server restart).\n"
+        "Your task was interrupted and its temporary files were wiped.\n"
+        "Please send the link again in a minute."
+    )
+
+    async def tell(job: Job):
+        try:
+            await job.status.edit_text(text)
+        except Exception:
+            pass
+        try:  # a fresh message actually triggers a push notification, edits don't
+            await app.send_message(job.chat_id, text, reply_to_message_id=job.reply_to)
+        except Exception:
+            pass
+
+    await asyncio.gather(*(tell(j) for j in jobs))
+    for j in jobs:
+        if j.task and not j.task.done():
+            j.task.cancel()
+    await asyncio.gather(*(j.task for j in jobs if j.task), return_exceptions=True)
+
+
+# ---------------------------------------------------------------- handlers
+def authorized(_, __, m: Message) -> bool:
+    return bool(m.from_user) and (not AUTH_USERS or m.from_user.id in AUTH_USERS)
+
+
+auth = filters.create(authorized)
+
+
+@app.on_message(filters.command(["start", "help"]) & auth)
+async def start(_, m: Message):
+    await m.reply_text(
+        "Send me links and I'll upload the files here.\n\n"
+        "• Google Drive file/folder links\n"
+        "• .m3u8 links (send the video + audio playlist together and I'll merge them)\n"
+        "• Direct download links\n\n"
+        "Add `| custom name` after the links to rename the file."
+    )
+
+
+@app.on_callback_query(filters.regex(r"^cancel:(\w+)$"))
+async def cancel_cb(_, cq: CallbackQuery):
+    job = ACTIVE.get(cq.matches[0].group(1))
+    if not job:
+        return await cq.answer("This task has already finished.", show_alert=False)
+    if cq.from_user.id != job.user_id and cq.from_user.id not in AUTH_USERS:
+        return await cq.answer("Only the person who started this task can cancel it.", show_alert=True)
+    job.cancelled = True
+    if job.task and not job.task.done():
+        job.task.cancel()
+    await cq.answer("Cancelling…")
+
+
+@app.on_message((filters.command("leech") | (filters.private & filters.text & ~filters.command(["start", "help"]))) & auth)
+async def leech(client: Client, m: Message):
+    text = m.text or ""
+    if m.command:
+        text = text.split(None, 1)[1] if len(text.split(None, 1)) > 1 else ""
+    if not text and m.reply_to_message:
+        text = m.reply_to_message.text or ""
+    await process(client, m, text)
+
+
+# ---------------------------------------------------------------- startup / shutdown
+async def health_server():
+    """Tiny HTTP server so Render's web service sees an open port (and uptime pingers have a URL)."""
+    from aiohttp import web
+
+    async def ok(_):
+        return web.Response(text="ok")
+
+    web_app = web.Application()
+    web_app.router.add_get("/", ok)
+    web_app.router.add_get("/health", ok)
+    runner = web.AppRunner(web_app)
+    await runner.setup()
+    await web.TCPSite(runner, "0.0.0.0", int(os.environ.get("PORT", "10000"))).start()
+
+
+async def main():
+    DOWNLOAD_DIR.mkdir(exist_ok=True)
+    await health_server()
+    await app.start()
+    log.info("Bot started")
+    await idle()  # returns on SIGTERM / SIGINT
+    await notify_shutdown()
+    await app.stop()
+
+
+if __name__ == "__main__":
+    app.run(main())

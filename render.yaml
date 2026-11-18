@@ -1,0 +1,17 @@
+services:
+  - type: web
+    name: leech-bot
+    runtime: docker
+    plan: free          # change to "starter" (or higher) for a worker that never sleeps and has more RAM
+    healthCheckPath: /health
+    envVars:
+      - key: API_ID
+        sync: false
+      - key: API_HASH
+        sync: false
+      - key: BOT_TOKEN
+        sync: false
+      - key: AUTH_USERS
+        sync: false
+      - key: MAX_PARALLEL
+        value: "1"
