@@ -16,6 +16,7 @@ Live progress panel shows %, size, speed, ETA and elapsed time.
 If the bot is restarted/redeployed, every user with a running task is notified.
 """
 import asyncio
+import json
 import logging
 import os
 import re
@@ -37,8 +38,14 @@ log = logging.getLogger("leech")
 API_ID = int(os.environ["API_ID"])
 API_HASH = os.environ["API_HASH"]
 BOT_TOKEN = os.environ["BOT_TOKEN"]
-# Comma separated Telegram user IDs allowed to use the bot. Empty = everyone (not recommended).
-AUTH_USERS = {int(x) for x in os.environ.get("AUTH_USERS", "").split(",") if x.strip()}
+# The owner can always use the bot and manages access with /adduser, /rmuser, /users.
+OWNER_ID = int(os.environ["OWNER_ID"])
+# Optional permanent users (comma separated IDs) that survive every restart, no database needed.
+SEED_USERS = {int(x) for x in os.environ.get("AUTH_USERS", "").split(",") if x.strip()}
+# Users added via /adduser are saved to MongoDB if MONGO_URI is set (recommended on Render, whose disk is wiped
+# on every deploy); otherwise to DATA_DIR/users.json, which does NOT survive a Render redeploy.
+MONGO_URI = os.environ.get("MONGO_URI", "").strip()
+USERS_FILE = Path(os.environ.get("DATA_DIR", ".")) / "users.json"
 DOWNLOAD_DIR = Path(os.environ.get("DOWNLOAD_DIR", "downloads"))
 MAX_PARALLEL = int(os.environ.get("MAX_PARALLEL", "2"))
 TG_LIMIT = 2000 * 1024 * 1024  # stay safely under 2 GiB (use 3.9 GB if the uploader account is Premium)
@@ -460,11 +467,148 @@ async def notify_shutdown():
 
 
 # ---------------------------------------------------------------- handlers
+USERS: set[int] = set(SEED_USERS)  # extended at startup with the saved list
+_requested: set[int] = set()  # people who already asked the owner for access this run
+_mongo_col = None
+
+
+def is_allowed(uid: int) -> bool:
+    return uid == OWNER_ID or uid in USERS
+
+
 def authorized(_, __, m: Message) -> bool:
-    return bool(m.from_user) and (not AUTH_USERS or m.from_user.id in AUTH_USERS)
+    return bool(m.from_user) and is_allowed(m.from_user.id)
 
 
 auth = filters.create(authorized)
+owner_only = filters.user(OWNER_ID)
+
+
+def _col():
+    global _mongo_col
+    if _mongo_col is None:
+        from pymongo import MongoClient  # imported lazily so the bot runs without it when MONGO_URI is unset
+
+        _mongo_col = MongoClient(MONGO_URI, serverSelectionTimeoutMS=8000)["leechbot"]["users"]
+    return _mongo_col
+
+
+def _load_saved_sync() -> set[int]:
+    if MONGO_URI:
+        return {int(d["_id"]) for d in _col().find({})}
+    try:
+        return {int(x) for x in json.loads(USERS_FILE.read_text())}
+    except Exception:
+        return set()
+
+
+def _persist_sync(uid: int, add: bool):
+    if MONGO_URI:
+        if add:
+            _col().replace_one({"_id": uid}, {"_id": uid}, upsert=True)
+        else:
+            _col().delete_one({"_id": uid})
+    else:
+        USERS_FILE.write_text(json.dumps(sorted(USERS - SEED_USERS)))
+
+
+async def set_user(uid: int, add: bool):
+    (USERS.add if add else USERS.discard)(uid)
+    try:
+        await asyncio.to_thread(_persist_sync, uid, add)
+    except Exception:
+        log.exception("could not persist user list")
+
+
+def parse_uid(m: Message) -> int | None:
+    parts = (m.text or "").split()
+    if len(parts) > 1 and parts[1].lstrip("-").isdigit():
+        return int(parts[1])
+    if m.reply_to_message and m.reply_to_message.from_user:
+        return m.reply_to_message.from_user.id
+    return None
+
+
+@app.on_message(filters.command("adduser") & owner_only)
+async def adduser(_, m: Message):
+    uid = parse_uid(m)
+    if uid is None:
+        return await m.reply_text("Usage: /adduser <user_id>  (or reply to one of their messages)")
+    await set_user(uid, True)
+    await m.reply_text(f"✅ {uid} can now use the bot.")
+    try:
+        await app.send_message(uid, "✅ You've been given access. Send me a link to get started.")
+    except Exception:
+        pass
+
+
+@app.on_message(filters.command(["rmuser", "removeuser"]) & owner_only)
+async def rmuser(_, m: Message):
+    uid = parse_uid(m)
+    if uid is None:
+        return await m.reply_text("Usage: /rmuser <user_id>  (or reply to one of their messages)")
+    if uid in SEED_USERS:
+        return await m.reply_text("That user is set in the AUTH_USERS env var; remove it there.")
+    await set_user(uid, False)
+    # Stop whatever they have running right now.
+    for job in list(ACTIVE.values()):
+        if job.user_id == uid:
+            job.cancelled = True
+            if job.task and not job.task.done():
+                job.task.cancel()
+    await m.reply_text(f"🚫 {uid} no longer has access.")
+
+
+@app.on_message(filters.command("users") & owner_only)
+async def list_users(_, m: Message):
+    lines = [f"👑 {OWNER_ID} (owner)"] + [f"• {u}" + (" (permanent)" if u in SEED_USERS else "") for u in sorted(USERS)]
+    busy = len(ACTIVE)
+    await m.reply_text("Authorized users:\n" + "\n".join(lines) + f"\n\nActive tasks: {busy}")
+
+
+@app.on_message(filters.private & ~auth, group=1)
+async def no_access(_, m: Message):
+    if not m.from_user:
+        return
+    uid = m.from_user.id
+    first_time = uid not in _requested
+    await m.reply_text(
+        "🔒 You don't have access to this bot.\n"
+        f"Your ID: {uid}\n"
+        + ("Your request has been sent to the owner." if first_time else "The owner has already been notified."),
+        parse_mode=None,
+    )
+    if first_time:
+        _requested.add(uid)
+        who = m.from_user.first_name or "Someone"
+        if m.from_user.username:
+            who += f" (@{m.from_user.username})"
+        try:
+            await app.send_message(
+                OWNER_ID, f"🔔 Access request\n{who}\nID: {uid}",
+                parse_mode=None,
+                reply_markup=InlineKeyboardMarkup([[
+                    InlineKeyboardButton("✅ Approve", callback_data=f"access:yes:{uid}"),
+                    InlineKeyboardButton("🚫 Deny", callback_data=f"access:no:{uid}"),
+                ]]),
+            )
+        except Exception:
+            log.warning("could not message owner (they must /start the bot once)")
+
+
+@app.on_callback_query(filters.regex(r"^access:(yes|no):(\d+)$") & owner_only)
+async def access_cb(_, cq: CallbackQuery):
+    approve, uid = cq.matches[0].group(1) == "yes", int(cq.matches[0].group(2))
+    if approve:
+        await set_user(uid, True)
+        await cq.message.edit_text(f"✅ Approved {uid}", parse_mode=None)
+        try:
+            await app.send_message(uid, "✅ You've been given access. Send me a link to get started.")
+        except Exception:
+            pass
+    else:
+        await cq.message.edit_text(f"🚫 Denied {uid}", parse_mode=None)
+    await cq.answer()
 
 
 @app.on_message(filters.command(["start", "help"]) & auth)
@@ -483,7 +627,7 @@ async def cancel_cb(_, cq: CallbackQuery):
     job = ACTIVE.get(cq.matches[0].group(1))
     if not job:
         return await cq.answer("This task has already finished.", show_alert=False)
-    if cq.from_user.id != job.user_id and cq.from_user.id not in AUTH_USERS:
+    if cq.from_user.id not in (job.user_id, OWNER_ID):
         return await cq.answer("Only the person who started this task can cancel it.", show_alert=True)
     job.cancelled = True
     if job.task and not job.task.done():
@@ -491,7 +635,7 @@ async def cancel_cb(_, cq: CallbackQuery):
     await cq.answer("Cancelling…")
 
 
-@app.on_message((filters.command("leech") | (filters.private & filters.text & ~filters.command(["start", "help"]))) & auth)
+@app.on_message((filters.command("leech") | (filters.private & filters.text & ~filters.regex(r"^/"))) & auth)
 async def leech(client: Client, m: Message):
     text = m.text or ""
     if m.command:
@@ -519,6 +663,11 @@ async def health_server():
 
 async def main():
     DOWNLOAD_DIR.mkdir(exist_ok=True)
+    try:
+        USERS.update(await asyncio.to_thread(_load_saved_sync))
+    except Exception:
+        log.exception("could not load saved users; continuing with env users only")
+    log.info("Loaded %d authorized user(s)", len(USERS))
     await health_server()
     await app.start()
     log.info("Bot started")
@@ -528,4 +677,6 @@ async def main():
 
 
 if __name__ == "__main__":
-    app.run(main())
+    # Newer Pyrogram/Kurigram versions changed Client.run(), so drive the loop ourselves.
+    # Use the same loop the Client captured at import time.
+    asyncio.get_event_loop().run_until_complete(main())

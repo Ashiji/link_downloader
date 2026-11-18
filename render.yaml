@@ -11,7 +11,11 @@ services:
         sync: false
       - key: BOT_TOKEN
         sync: false
-      - key: AUTH_USERS
+      - key: OWNER_ID
+        sync: false
+      - key: MONGO_URI      # optional but recommended: keeps /adduser list across deploys
+        sync: false
+      - key: AUTH_USERS     # optional: permanent extra users, comma separated
         sync: false
       - key: MAX_PARALLEL
         value: "1"
