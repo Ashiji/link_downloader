@@ -47,9 +47,11 @@ SEED_USERS = {int(x) for x in os.environ.get("AUTH_USERS", "").split(",") if x.s
 MONGO_URI = os.environ.get("MONGO_URI", "").strip()
 USERS_FILE = Path(os.environ.get("DATA_DIR", ".")) / "users.json"
 DOWNLOAD_DIR = Path(os.environ.get("DOWNLOAD_DIR", "downloads"))
-# Render Free has very limited CPU/RAM. One active transfer avoids memory and CPU
-# contention; increase only if your instance has more resources.
+# Keep one job active on Render Free, but parallelize the network requests inside
+# that job. This avoids competing jobs while allowing faster range-capable sources.
 MAX_PARALLEL = max(1, min(int(os.environ.get("MAX_PARALLEL", "1")), 2))
+HTTP_RANGE_WORKERS = max(1, min(int(os.environ.get("HTTP_RANGE_WORKERS", "4")), 6))
+HTTP_RANGE_CHUNK = max(1, int(os.environ.get("HTTP_RANGE_CHUNK_MB", "4"))) * 1024 * 1024
 TG_LIMIT = 2000 * 1024 * 1024  # stay safely under 2 GiB (use 3.9 GB if the uploader account is Premium)
 
 UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124 Safari/537.36"
@@ -63,9 +65,11 @@ app = Client(
     api_hash=API_HASH,
     bot_token=BOT_TOKEN,
     in_memory=True,
-    workers=2,
-    max_concurrent_transmissions=1,
-    sleep_threshold=30,
+    workers=4,
+    # Multiple MTProto file parts can upload concurrently. Keep this moderate
+    # because Render Free has limited RAM/CPU and Telegram may apply its own limits.
+    max_concurrent_transmissions=4,
+    sleep_threshold=60,
 )
 sem = asyncio.Semaphore(MAX_PARALLEL)
 
@@ -196,33 +200,143 @@ class Tracker:
 
 # ---------------------------------------------------------------- downloaders
 async def dl_direct(url: str, dest: Path, name: str | None, panel: Panel, idx) -> Path:
-    # A single connection is sufficient for a streamed download and keeps RAM low.
-    timeout = aiohttp.ClientTimeout(
-        total=None, sock_connect=30, sock_read=120
+    """Download direct links, using HTTP byte ranges when the host supports them.
+
+    Range downloads use a few independent connections for large files. Hosts that
+    ignore Range requests automatically fall back to one streamed connection.
+    """
+    timeout = aiohttp.ClientTimeout(total=None, sock_connect=30, sock_read=180)
+    connector = aiohttp.TCPConnector(
+        limit=HTTP_RANGE_WORKERS + 1,
+        limit_per_host=HTTP_RANGE_WORKERS + 1,
+        ttl_dns_cache=600,
+        enable_cleanup_closed=True,
     )
-    connector = aiohttp.TCPConnector(limit=2, ttl_dns_cache=300)
+    headers = {
+        "User-Agent": UA,
+        "Accept-Encoding": "identity",
+        "Connection": "keep-alive",
+    }
+
+    def get_filename(response) -> str:
+        if name:
+            return safe_name(name)
+        cd = response.headers.get("Content-Disposition", "")
+        match = re.search(r"filename\*?=(?:UTF-8'')?\"?([^\";]+)", cd, re.I)
+        filename = unquote(match.group(1)) if match else ""
+        if not filename:
+            filename = unquote(Path(urlparse(str(response.url)).path).name)
+        return safe_name(filename or "download")
+
     async with aiohttp.ClientSession(
-        headers={"User-Agent": UA},
+        headers=headers,
         timeout=timeout,
         connector=connector,
         auto_decompress=False,
-    ) as s:
-        async with s.get(url, allow_redirects=True) as r:
-            r.raise_for_status()
-            fname = name
-            if not fname:
-                cd = r.headers.get("Content-Disposition", "")
-                m = re.search(r'filename\*?=(?:UTF-8\'\')?"?([^";]+)', cd)
-                fname = unquote(m.group(1)) if m else unquote(Path(urlparse(url).path).name) or "download"
-            path = dest / safe_name(fname)
-            total = int(r.headers.get("Content-Length", 0))
-            tr = Tracker(panel, "⬇️ Downloading", path.name, idx)
-            done = 0
-            with open(path, "wb") as f:
-                async for chunk in r.content.iter_chunked(1 << 20):
-                    f.write(chunk)
-                    done += len(chunk)
-                    await tr.update(done, total)
+    ) as session:
+        # Probe with a one-byte range. A 206 response plus Content-Range proves
+        # that the origin supports parallel byte-range requests.
+        probe = await session.get(url, headers={"Range": "bytes=0-0"}, allow_redirects=True)
+        if probe.status == 206:
+            content_range = probe.headers.get("Content-Range", "")
+            match = re.fullmatch(r"bytes\s+0-0/(\d+)", content_range.strip(), re.I)
+            total = int(match.group(1)) if match else 0
+            filename = get_filename(probe)
+            path = dest / filename
+            probe.release()
+
+            if total > 0 and total > HTTP_RANGE_CHUNK:
+                tr = Tracker(panel, "⬇️ Downloading (parallel)", path.name, idx)
+                workers = min(HTTP_RANGE_WORKERS, max(1, (total + HTTP_RANGE_CHUNK - 1) // HTTP_RANGE_CHUNK))
+                done = 0
+                done_lock = asyncio.Lock()
+                range_sem = asyncio.Semaphore(workers)
+                with open(path, "wb") as output:
+                    output.truncate(total)
+
+                    async def fetch_range(start: int, end: int):
+                        nonlocal done
+                        async with range_sem:
+                            async with session.get(
+                                url,
+                                headers={"Range": f"bytes={start}-{end}"},
+                                allow_redirects=True,
+                            ) as response:
+                                if response.status != 206:
+                                    raise IOError(f"Server stopped honoring byte ranges (HTTP {response.status})")
+                                cr = response.headers.get("Content-Range", "")
+                                expected_prefix = f"bytes {start}-{end}/"
+                                if not cr.lower().startswith(expected_prefix.lower()):
+                                    raise IOError(f"Unexpected Content-Range: {cr}")
+                                position = start
+                                async for block in response.content.iter_chunked(1024 * 1024):
+                                    if not block:
+                                        continue
+                                    output.seek(position)
+                                    output.write(block)
+                                    position += len(block)
+                                    async with done_lock:
+                                        done += len(block)
+                                        current = done
+                                    await tr.update(current, total)
+                                if position != end + 1:
+                                    raise IOError(f"Incomplete range {start}-{end}: received {position - start} bytes")
+
+                    ranges = [
+                        (start, min(total - 1, start + HTTP_RANGE_CHUNK - 1))
+                        for start in range(0, total, HTTP_RANGE_CHUNK)
+                    ]
+                    try:
+                        await asyncio.gather(*(fetch_range(a, b) for a, b in ranges))
+                    except Exception:
+                        # A failed partial file must never be sent. Retry once using
+                        # the ordinary sequential path, which works with more hosts.
+                        output.close()
+                        path.unlink(missing_ok=True)
+                        async with session.get(url, allow_redirects=True) as response:
+                            response.raise_for_status()
+                            fallback_path = dest / get_filename(response)
+                            fallback_total = int(response.headers.get("Content-Length", 0) or 0)
+                            fallback_tracker = Tracker(panel, "⬇️ Downloading (single stream)", fallback_path.name, idx)
+                            received = 0
+                            with open(fallback_path, "wb") as fallback_file:
+                                async for block in response.content.iter_chunked(1024 * 1024):
+                                    fallback_file.write(block)
+                                    received += len(block)
+                                    await fallback_tracker.update(received, fallback_total)
+                            return fallback_path
+                return path
+
+            # Tiny or unknown-size range response: do a normal full download.
+            async with session.get(url, allow_redirects=True) as response:
+                response.raise_for_status()
+                path = dest / get_filename(response)
+                total = int(response.headers.get("Content-Length", 0) or 0)
+                tr = Tracker(panel, "⬇️ Downloading", path.name, idx)
+                received = 0
+                with open(path, "wb") as output:
+                    async for block in response.content.iter_chunked(1024 * 1024):
+                        output.write(block)
+                        received += len(block)
+                        await tr.update(received, total)
+                return path
+
+        # Range unsupported: the probe response is normally the complete 200 body,
+        # so reuse it rather than making another request.
+        if probe.status >= 400:
+            probe.raise_for_status()
+        path = dest / get_filename(probe)
+        total = int(probe.headers.get("Content-Length", 0) or 0)
+        tr = Tracker(panel, "⬇️ Downloading", path.name, idx)
+        received = 0
+        try:
+            with open(path, "wb") as output:
+                async for block in probe.content.iter_chunked(1024 * 1024):
+                    output.write(block)
+                    received += len(block)
+                    await tr.update(received, total)
+        finally:
+            probe.release()
     return path
 
 
@@ -351,18 +465,79 @@ async def split_file(path: Path) -> list[Path]:
 
 
 async def probe(path: Path) -> tuple[int, int, int]:
-    """Return (duration, width, height) via ffprobe; zeros on failure."""
+    """Return (duration, width, height) using ffprobe JSON output."""
     rc, out = await run(
         "ffprobe", "-v", "error", "-select_streams", "v:0",
         "-show_entries", "stream=width,height:format=duration",
-        "-of", "csv=p=0:s=x", str(path),
+        "-of", "json", str(path),
     )
     try:
-        nums = re.findall(r"[\d.]+", out)
-        w, h, d = int(nums[0]), int(nums[1]), int(float(nums[2]))
-        return d, w, h
-    except Exception:
+        data = json.loads(out)
+        streams = data.get("streams", [])
+        fmt = data.get("format", {})
+        if not streams:
+            return 0, 0, 0
+        stream = streams[0]
+        return (
+            int(float(fmt.get("duration", 0) or 0)),
+            int(stream.get("width", 0) or 0),
+            int(stream.get("height", 0) or 0),
+        )
+    except (ValueError, TypeError, KeyError, json.JSONDecodeError):
         return 0, 0, 0
+
+
+async def detect_and_prepare_video(path: Path) -> tuple[Path, int, int, int] | None:
+    """Detect video by its actual streams, not by its filename extension.
+
+    When possible, remux to MP4 with stream copy (no re-encoding, low CPU use).
+    If remuxing is unsupported, keep the original file and still send it as video.
+    """
+    rc, out = await run(
+        "ffprobe", "-v", "error", "-show_entries",
+        "format=format_name,duration:stream=codec_type,width,height",
+        "-of", "json", str(path),
+    )
+    if rc != 0:
+        return None
+
+    try:
+        data = json.loads(out)
+        streams = data.get("streams", [])
+        video_streams = [item for item in streams if item.get("codec_type") == "video"]
+        if not video_streams:
+            return None
+        video = video_streams[0]
+        duration = int(float(data.get("format", {}).get("duration", 0) or 0))
+        width = int(video.get("width", 0) or 0)
+        height = int(video.get("height", 0) or 0)
+        format_name = data.get("format", {}).get("format_name", "").lower()
+    except (ValueError, TypeError, KeyError, json.JSONDecodeError):
+        return None
+
+    # Files with a missing/wrong suffix are given a useful MP4 suffix when the
+    # underlying container is already MP4/MOV; no media data is re-encoded.
+    if any(token in format_name for token in ("mp4", "mov", "3gp", "mj2")):
+        if path.suffix.lower() != ".mp4":
+            corrected = path.with_name(path.stem + ".mp4")
+            if corrected.exists() and corrected != path:
+                corrected = path.with_name(f"{path.stem}_{uuid.uuid4().hex[:6]}.mp4")
+            path.rename(corrected)
+            path = corrected
+        return path, duration, width, height
+
+    # Try a fast container-only remux. This does not decode or re-encode streams.
+    remuxed = path.with_name(path.stem + "_telegram.mp4")
+    remux_rc, _ = await run(
+        "ffmpeg", "-y", "-hide_banner", "-loglevel", "error", "-threads", "1",
+        "-i", str(path), "-map", "0:v:0", "-map", "0:a?", "-c", "copy",
+        "-movflags", "+faststart", str(remuxed),
+    )
+    if remux_rc == 0 and remuxed.exists() and remuxed.stat().st_size > 0:
+        return remuxed, duration, width, height
+
+    remuxed.unlink(missing_ok=True)
+    return path, duration, width, height
 
 
 async def make_thumb(path: Path, duration: int) -> Path | None:
@@ -390,14 +565,28 @@ async def upload(client: Client, job: Job, path: Path, panel: Panel, idx: tuple[
         async def cb(cur, tot, tr=tr):
             await tr.update(cur, tot)
 
-        if f.suffix.lower() in VIDEO_EXT and len(files) == 1:
-            dur, w, h = await probe(f)
-            thumb = await make_thumb(f, dur)
-            await client.send_video(
-                job.chat_id, str(f), caption=f.name, duration=dur, width=w, height=h,
-                thumb=str(thumb) if thumb else None, supports_streaming=True,
-                progress=cb, reply_to_message_id=job.reply_to,
-            )
+        # Detect the real media streams. URLs often have no extension or use
+        # generic names such as download.bin, so extension checks are unreliable.
+        video_info = await detect_and_prepare_video(f) if len(files) == 1 else None
+        if video_info:
+            video_path, dur, w, h = video_info
+            thumb = await make_thumb(video_path, dur) if dur > 0 else None
+            try:
+                await client.send_video(
+                    job.chat_id,
+                    str(video_path),
+                    caption=video_path.name,
+                    duration=dur,
+                    width=w,
+                    height=h,
+                    thumb=str(thumb) if thumb else None,
+                    supports_streaming=True,
+                    progress=cb,
+                    reply_to_message_id=job.reply_to,
+                )
+            finally:
+                if thumb:
+                    thumb.unlink(missing_ok=True)
         else:
             await client.send_document(
                 job.chat_id, str(f), caption=f.name, force_document=True,
