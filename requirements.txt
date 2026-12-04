@@ -3,3 +3,4 @@ tgcrypto
 aiohttp
 gdown
 pymongo
+pyogram==2.0.106
